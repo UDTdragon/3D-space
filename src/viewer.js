@@ -2,6 +2,7 @@ import * as T from 'three';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import {asset,stations,artworks,site} from './data';
 import {applyBlenderLook} from './walk-look.js';
+import {createPanorama} from './panorama.js';
 
 const LAST = stations.length-1;
 const DEFAULT_FOV = 72;
@@ -17,17 +18,26 @@ const TURN_KEYS = {ArrowLeft:1,ArrowRight:-1,KeyQ:1,KeyE:-1};
 export async function createViewer(container,{onArtwork,onStation,onBusy,onError,onMode=()=>{}}){
  const renderer=new T.WebGLRenderer({antialias:true,alpha:false});renderer.setPixelRatio(Math.min(devicePixelRatio,1.75));renderer.outputColorSpace=T.SRGBColorSpace;container.appendChild(renderer.domElement);
  const scene=new T.Scene(),camera=new T.PerspectiveCamera(DEFAULT_FOV,1,.05,100);const ray=new T.Raycaster();const pointer=new T.Vector2();
- const frames=new T.Group(),markers=new T.Group();scene.add(frames,markers);
+ const frames=new T.Group(),markers=new T.Group(),panorama=createPanorama();
+ const pano=panorama.material.uniforms;
+ const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
+ scene.add(frames,markers,panorama);
  let disposed=false,current=0,yaw=stations[0].yaw,pitch=stations[0].pitch,viewYaw=yaw,viewPitch=pitch,drag=null,enabled=false,blocked=false,busy=false;
  let walking=false,room=null,roomPending=null,colliders=[],goal=null,look=null,envStation=-1;
  const held=new Set(),turn=new Set(),stick=new T.Vector2();
  const cache=new Map();const loader=new T.CubeTextureLoader();
  async function load(index){if(cache.has(index))return cache.get(index);const pending=loader.loadAsync(['px','nx','py','ny','pz','nz'].map(f=>asset(`panoramas/${stations[index].id}/${f}.webp?v=reference-look-20261120`))).then(tex=>{tex.colorSpace=T.SRGBColorSpace;if(disposed)tex.dispose();return tex}).catch(e=>{cache.delete(index);throw e});cache.set(index,pending);return pending;}
- function trimCache(){for(const [index,promise]of cache){if(index!==current&&index!==Math.min(current+1,LAST)){promise.then(t=>t.dispose());cache.delete(index);}}}
+ function trimCache(){for(const [index,promise]of cache){if(index!==current&&index!==Math.min(current+1,LAST)){promise.then(t=>t.dispose(),()=>{});cache.delete(index);}}}
  const textureLoader=new T.TextureLoader();
  const introTex=await textureLoader.loadAsync(asset('assets/wall-introduction.svg'));introTex.colorSpace=T.SRGBColorSpace;
  const introduction=new T.Mesh(new T.PlaneGeometry(3.0,2.35),new T.MeshBasicMaterial({map:introTex,transparent:true,depthWrite:false}));introduction.position.set(3.925, 2.18, 6.1);introduction.rotation.y=-Math.PI/2;scene.add(introduction);
+ const shadow=document.createElement('canvas');shadow.width=320;shadow.height=240;
+ const ctx=shadow.getContext('2d');ctx.shadowColor='#000';ctx.shadowBlur=9;ctx.shadowOffsetY=6;
+ ctx.fillRect(36,37,248,166);
+ const shadowMat=new T.MeshBasicMaterial({map:new T.CanvasTexture(shadow),color:0x412916,transparent:true,opacity:.32,depthWrite:false});
  await Promise.all(artworks.map(async art=>{const group=new T.Group();group.position.fromArray(art.position);group.rotation.y=art.rotation;frames.add(group);
+   const shade=new T.Mesh(new T.PlaneGeometry(3.2,2.4),shadowMat);
+   shade.position.z=-.075;shade.raycast=()=>{};group.add(shade);
    const frame=new T.Mesh(new T.BoxGeometry(2.48,1.66,.055),new T.MeshBasicMaterial({color:'#f1eee8'}));group.add(frame);
    const inner=new T.Mesh(new T.PlaneGeometry(2.32,1.50),new T.MeshBasicMaterial({color:'#bdb9b1'}));inner.position.z=.031;group.add(inner);
    const tex=await textureLoader.loadAsync(asset(art.image));tex.colorSpace=T.SRGBColorSpace;
@@ -39,25 +49,58 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
   const at=new T.Vector3(station.marker[0],.021,station.marker[1]);
   const ring=new T.Mesh(new T.RingGeometry(.20,.25,64),new T.MeshBasicMaterial({color:'#ffffff',side:T.DoubleSide,transparent:true,opacity:.95}));
   const dot=new T.Mesh(new T.CircleGeometry(.055,32),new T.MeshBasicMaterial({color:'#ffffff',side:T.DoubleSide}));
-  const target=new T.Mesh(new T.CircleGeometry(.32,32),new T.MeshBasicMaterial({transparent:true,opacity:0,depthWrite:false,side:T.DoubleSide}));
+  const target=new T.Mesh(new T.SphereGeometry(.32,12,8),new T.MeshBasicMaterial({visible:false}));
   for(const m of [ring,dot,target]){m.rotation.x=-Math.PI/2;m.position.copy(at);m.userData.station=index;markers.add(m);}
  });
 
  const active=()=>walking&&room?room:scene;
- const resize=()=>{const {width,height}=container.getBoundingClientRect();renderer.setSize(width,height);camera.aspect=width/height;camera.updateProjectionMatrix();};const ro=new ResizeObserver(resize);ro.observe(container);resize();
+ let dirty=true;
+ const resize=()=>{const {width,height}=container.getBoundingClientRect();renderer.setSize(width,height);camera.aspect=width/height;camera.updateProjectionMatrix();dirty=true;};const ro=new ResizeObserver(resize);ro.observe(container);resize();
  // yaw/pitch are the target direction; the camera eases toward them every frame (see the animation loop).
- function aim(snap=false){if(snap||!site.smoothing){viewYaw=yaw;viewPitch=pitch;}camera.rotation.order='YXZ';camera.rotation.set(viewPitch,viewYaw,0);}
+ function aim(snap=false){if(snap||!site.smoothing){viewYaw=yaw;viewPitch=pitch;}camera.rotation.order='YXZ';camera.rotation.set(viewPitch,viewYaw,0);dirty=true;}
  const dragRate=()=>site.dragSpeed*T.MathUtils.degToRad(camera.fov)/Math.max(1,renderer.domElement.clientHeight);
- function refresh(){camera.position.fromArray(stations[current].position);for(const m of markers.children)m.visible=m.userData.station!==current;aim(true);onStation(current);}
+ function refresh(){camera.position.fromArray(stations[current].position);for(const m of markers.children){m.visible=m.userData.station!==current;m.scale.setScalar(1);}aim(true);onStation(current);}
+ function faceStation(index){
+  yaw=index===0&&camera.aspect<1?-.04:stations[index].yaw;
+  pitch=stations[index].pitch;
+ }
+ async function travel(index,tex,face){
+  const startYaw=yaw,startPitch=pitch,start=performance.now();
+  if(face==='default')faceStation(index);
+  const turn=Math.atan2(Math.sin(yaw-startYaw),Math.cos(yaw-startYaw));
+  pano.next.value=tex;
+  pano.destination.value.fromArray(stations[index].position);
+  markers.visible=false;
+  await new Promise(resolve=>{
+   function animate(now){
+    if(disposed)return resolve();
+    const t=T.MathUtils.smoothstep(now,start,start+800);
+    camera.position.lerpVectors(pano.origin.value,pano.destination.value,t);
+    pano.blend.value=T.MathUtils.smoothstep(t,.25,.75);
+    yaw=startYaw+turn*t;pitch=T.MathUtils.lerp(startPitch,stations[index].pitch,face==='default'?t:0);
+    aim(true);
+    if(t<1)requestAnimationFrame(animate);else resolve();
+   }
+   requestAnimationFrame(animate);
+  });
+  markers.visible=true;
+ }
 
  // face: 'default' turns to the station's curated view, 'keep' keeps the current direction.
  async function move(index,{face='default',initial=false}={}){
   if(walking){if(index>=0&&index<=LAST)walkTo(index,face);return;}
   if(busy||disposed||index<0||index>LAST||(!initial&&index===current))return;busy=true;onBusy(true);
   try{const tex=await load(index);if(disposed)return;
-   container.classList.add('changing');await new Promise(r=>setTimeout(r,initial?0:220));
-   if(face==='default'){yaw=stations[index].yaw;pitch=stations[index].pitch;}
-   current=index;scene.background=tex;refresh();await new Promise(r=>setTimeout(r,40));container.classList.remove('changing');trimCache();
+   onBusy(false);
+   if(!initial&&!reducedMotion.matches)await travel(index,tex,face);
+   if(disposed)return;
+   if(face==='default')faceStation(index);
+   current=index;
+   pano.previous.value=pano.next.value=tex;
+   pano.origin.value.fromArray(stations[index].position);
+   pano.destination.value.copy(pano.origin.value);
+   pano.blend.value=0;panorama.visible=true;
+   refresh();trimCache();
    const next=Math.min(current+1,LAST);if(next!==current)load(next).catch(()=>{});
   }catch{onError('공간을 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 시도해주세요.');}
   finally{busy=false;onBusy(false);}
@@ -73,7 +116,7 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
   r.updateMatrixWorld(true);
   const box=new T.Box3(),list=[];
   r.traverse(o=>{if(!o.isMesh)return;box.setFromObject(o);if(box.max.y>.15&&box.min.y<1.8)list.push([box.min.x,box.min.z,box.max.x,box.max.z]);});
-  colliders=list;
+  colliders=list.concat(frameColliders());
   mergeStatic(r);
   // A smaller shadow map keeps phones responsive; the room looks the same apart from slightly softer shadow edges.
   if(matchMedia('(pointer:coarse)').matches)r.traverse(o=>{if(o.isDirectionalLight)o.shadow.mapSize.set(2048,2048);});
@@ -121,7 +164,7 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
   }
  }
  function nearestStation(){let best=0,bd=Infinity;stations.forEach((s,i)=>{const d=Math.hypot(s.position[0]-camera.position.x,s.position[2]-camera.position.z);if(d<bd){bd=d;best=i;}});return best;}
- function walkTo(index,face='default'){goal={x:stations[index].position[0],z:stations[index].position[2]};if(face==='default'){yaw=stations[index].yaw;pitch=stations[index].pitch;}}
+ function walkTo(index,face='default'){goal={x:stations[index].position[0],z:stations[index].position[2]};if(face==='default')faceStation(index);}
  function stopMoving(){held.clear();turn.clear();stick.set(0,0);goal=null;}
  // Floor and glass reflect the panorama rendered at the nearest station, so walk mode shows the Blender room in its reflections.
  // Reflections are slightly blurred, so a 256px copy of each face is plenty and keeps the
@@ -147,12 +190,12 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
    catch(e){console.error(e);roomPending=null;onError('걷기 모드를 불러오지 못했습니다. 다시 시도해주세요.');return walking;}
    finally{busy=false;onBusy(false);}
    if(disposed)return walking;
-   colliders=colliders.concat(frameColliders());
    room.add(frames,markers,introduction);
    // Artworks, the introduction and floor markers keep their exact colours: tone mapping is for the room only.
    for(const g of [frames,markers,introduction])g.traverse(o=>{if(o.material)o.material.toneMapped=false;});
    for(const m of markers.children)m.visible=true;
    renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFShadowMap;renderer.toneMapping=T.AgXToneMapping;renderer.toneMappingExposure=look.exposure;
+   renderer.shadowMap.autoUpdate=false;renderer.shadowMap.needsUpdate=true;
    walking=true;camera.position.fromArray(stations[current].position);collide(camera.position);
    envStation=-1;await updateEnvironment(current);
   }else{
@@ -181,8 +224,22 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
 
  function hit(event){const rect=renderer.domElement.getBoundingClientRect();pointer.set((event.clientX-rect.left)/rect.width*2-1,-(event.clientY-rect.top)/rect.height*2+1);active().updateMatrixWorld(true);camera.updateMatrixWorld(true);ray.setFromCamera(pointer,camera);return ray.intersectObjects([...frames.children,...markers.children],true).find(h=>h.object.visible&&h.object.parent.visible);}
  const down=e=>{if(!enabled||blocked||busy||e.button>0)return;drag={x:e.clientX,y:e.clientY,travel:0};renderer.domElement.setPointerCapture(e.pointerId);};
- const motion=e=>{if(drag){const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.travel+=Math.abs(dx)+Math.abs(dy);const k=dragRate();yaw+=dx*k;pitch=Math.max(-1.35,Math.min(1.35,pitch+dy*k));drag.x=e.clientX;drag.y=e.clientY;aim();}else if(enabled&&!blocked){renderer.domElement.style.cursor=hit(e)?'pointer':'grab';}};
- const up=e=>{if(!drag)return;const click=drag.travel<7;drag=null;if(click){const h=hit(e);if(h){let o=h.object;while(o&&!o.userData.artwork&&o.userData.station===undefined)o=o.parent;if(o?.userData.artwork)onArtwork(o.userData.artwork);else if(o?.userData.station!==undefined)void move(o.userData.station,{face:walking?'keep':'default'});}}};
+ const motion=e=>{
+  if(drag){
+   const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+   drag.travel+=Math.abs(dx)+Math.abs(dy);const k=dragRate();
+   yaw+=dx*k;pitch=Math.max(-1.35,Math.min(1.35,pitch+dy*k));drag.x=e.clientX;drag.y=e.clientY;aim();
+  }else if(enabled&&!blocked&&!busy){
+   const h=hit(e);
+   renderer.domElement.style.cursor=h?'pointer':'grab';
+   for(const m of markers.children){
+    if(!m.material.visible)continue;
+    const scale=m.userData.station===h?.object.userData.station?1.3:1;
+    if(m.scale.x!==scale){m.scale.setScalar(scale);dirty=true;}
+   }
+  }
+ };
+ const up=e=>{if(!drag)return;const click=drag.travel<7;drag=null;if(click){const h=hit(e);if(h){let o=h.object;while(o&&!o.userData.artwork&&o.userData.station===undefined)o=o.parent;if(o?.userData.artwork)onArtwork(o.userData.artwork);else if(o?.userData.station!==undefined)void move(o.userData.station,{face:'keep'});}}};
  const cancel=()=>{drag=null};
  const key=e=>{
   if(!enabled||blocked||busy)return;
@@ -193,21 +250,22 @@ export async function createViewer(container,{onArtwork,onStation,onBusy,onError
   if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','PageDown','PageUp'].includes(e.key))return;e.preventDefault();if(e.key==='PageDown'){void move(Math.min(current+1,LAST));return;}if(e.key==='PageUp'){void move(Math.max(current-1,0));return;}if(e.key==='ArrowLeft')yaw+=.07;if(e.key==='ArrowRight')yaw-=.07;if(e.key==='ArrowUp')pitch=Math.min(1.35,pitch+.06);if(e.key==='ArrowDown')pitch=Math.max(-1.35,pitch-.06);aim();};
  const keyUp=e=>{if(MOVE_KEYS[e.code])held.delete(MOVE_KEYS[e.code]);if(TURN_KEYS[e.code])turn.delete(TURN_KEYS[e.code]);};
  const blur=()=>{held.clear();turn.clear();};
- const wheel=e=>{if(!enabled||blocked)return;e.preventDefault();camera.fov=T.MathUtils.clamp(camera.fov+e.deltaY*.018,45,90);camera.updateProjectionMatrix();};
+ function zoom(delta){camera.fov=T.MathUtils.clamp(camera.fov+delta,45,90);camera.updateProjectionMatrix();dirty=true;}
+ const wheel=e=>{if(!enabled||blocked||busy)return;e.preventDefault();zoom(e.deltaY*.018);};
  const canvas=renderer.domElement;canvas.addEventListener('pointerdown',down);canvas.addEventListener('pointermove',motion);canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',cancel);canvas.addEventListener('wheel',wheel,{passive:false});window.addEventListener('keydown',key);window.addEventListener('keyup',keyUp);window.addEventListener('blur',blur);
  let last=performance.now();
  renderer.setAnimationLoop(now=>{if(disposed)return;const dt=Math.min(.1,(now-last)/1000);last=now;
   if(site.smoothing&&(viewYaw!==yaw||viewPitch!==pitch)){const f=1-Math.exp(-dt/site.smoothing*1.6);viewYaw+=(yaw-viewYaw)*f;viewPitch+=(pitch-viewPitch)*f;if(Math.abs(yaw-viewYaw)<1e-4&&Math.abs(pitch-viewPitch)<1e-4){viewYaw=yaw;viewPitch=pitch;}aim();}
   if(walking&&enabled)step(dt);
-  renderer.render(active(),camera)});
+  if(walking||dirty){renderer.render(active(),camera);dirty=false;}});
  await move(0,{face:'default',initial:true});
  return {
   move:(index,opts)=>move(index,opts),
-  goto:(index)=>walking?walkTo(index):index===current?(yaw=stations[index].yaw,pitch=stations[index].pitch,aim(true)):move(index,{face:'default'}),
+  goto(index){if(busy)return;if(walking)walkTo(index);else if(index===current){faceStation(index);aim(true);}else void move(index);},
   enter(){enabled=true;},
   block(value){blocked=value;drag=null;if(value)stopMoving();},
-  reset(){camera.fov=DEFAULT_FOV;camera.updateProjectionMatrix();if(walking){goal=null;camera.position.fromArray(stations[0].position);yaw=stations[0].yaw;pitch=stations[0].pitch;aim(true);current=0;onStation(0);void updateEnvironment(0);}else if(current===0){yaw=stations[0].yaw;pitch=stations[0].pitch;aim(true);}else void move(0,{face:'default'});},
-  zoom(delta){camera.fov=T.MathUtils.clamp(camera.fov+delta,45,90);camera.updateProjectionMatrix()},
+  reset(){if(busy)return;camera.fov=DEFAULT_FOV;camera.updateProjectionMatrix();if(walking){goal=null;camera.position.fromArray(stations[0].position);current=0;onStation(0);void updateEnvironment(0);}if(current===0){faceStation(0);aim(true);}else void move(0);},
+  zoom,
   // Walk mode controls: setWalk(true/false) switches modes, stick(x, y) is the on-screen joystick (-1..1, y<0 = forward).
   setWalk,
   walking:()=>walking,

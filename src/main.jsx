@@ -70,9 +70,10 @@ function Joystick({onMove}){
 }
 
 function App(){const host=useRef(),viewer=useRef(),bgm=useRef(null);const [entered,setEntered]=useState(false),[entering,setEntering]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState(true),[station,setStation]=useState(0),[art,setArt]=useState(null),[slide,setSlide]=useState(0),[error,setError]=useState(''),[retry,setRetry]=useState(0),[list,setList]=useState(false),[menu,setMenu]=useState(false),[music,setMusic]=useState(false),[walk,setWalk]=useState(false);
+ const [intro,setIntro]=useState(false);
  const openArt=useCallback((a,s=0)=>{setArt(a);setSlide(s)},[]);
  useEffect(()=>{let cancelled=false;setReady(false);setError('');createViewer(host.current,{onArtwork:a=>openArt(a,0),onStation:setStation,onBusy:setBusy,onError:setError,onMode:setWalk}).then(v=>{if(cancelled)v.dispose();else{viewer.current=v;setReady(true);if(entered)v.enter();if(import.meta.env.DEV)window.gallery=v;}}).catch(e=>{console.error(e);setBusy(false);setError('전시관을 열 수 없습니다. WebGL 지원과 네트워크 연결을 확인해주세요.')});return()=>{cancelled=true;viewer.current?.dispose();viewer.current=null;};},[retry]);
- useEffect(()=>{viewer.current?.block(Boolean(art)||list);},[art,list]);
+ useEffect(()=>{viewer.current?.block(Boolean(art)||list||intro);},[art,list,intro]);
  useEffect(()=>()=>bgm.current?.dispose(),[]);
  // Music fades out while a video slide is playing.
  const mediaSlide=art&&slideKind(art.slides[slide])!=='image';
@@ -80,7 +81,7 @@ function App(){const host=useRef(),viewer=useRef(),bgm=useRef(null);const [enter
  useEffect(()=>{if(!menu)return;const close=e=>{if(!e.target.closest('.corner'))setMenu(false)};const esc=e=>{if(e.key==='Escape')setMenu(false)};window.addEventListener('pointerdown',close);window.addEventListener('keydown',esc);return()=>{window.removeEventListener('pointerdown',close);window.removeEventListener('keydown',esc)}},[menu]);
  const toggleWalk=useCallback(()=>{void viewer.current?.setWalk(!viewer.current.walking());},[]);
  // V switches between the panorama view and walk mode.
- useEffect(()=>{if(!entered)return;const key=e=>{if(e.code==='KeyV'&&!e.repeat&&!art&&!list&&!menu)toggleWalk();};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[entered,art,list,menu,toggleWalk]);
+ useEffect(()=>{if(!entered)return;const key=e=>{if(e.code==='KeyV'&&!e.repeat&&!art&&!list&&!menu&&!intro)toggleWalk();};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[entered,art,list,menu,intro,toggleWalk]);
  const enter=()=>{if(!ready||busy||error||entering)return;setEntering(true);setTimeout(()=>{setEntered(true);setEntering(false);viewer.current.enter();},650);};
  return <main className={entered?'exhibition entered':'exhibition'}>
   <div className="room" data-station={station} ref={host} role="application" aria-label="가상 전시 공간. 드래그 또는 방향키로 둘러보기" tabIndex={0}/>
@@ -92,6 +93,7 @@ function App(){const host=useRef(),viewer=useRef(),bgm=useRef(null);const [enter
    </div>
   </div>}
   <header>
+   {entered&&<button className="intro-link" onClick={()=>setIntro(true)}>전시 소개 <ArrowUpRight size={15}/></button>}
    <div className="header-right">
     {!entered&&<><span className="live-dot"/>NEOIZE EVENTS<span className="year">2026</span></>}
     {entered&&<button className="icon-button home" title="첫 지점으로" aria-label="첫 지점으로" onClick={()=>viewer.current.reset()}><RotateCcw size={18}/></button>}
@@ -110,8 +112,14 @@ function App(){const host=useRef(),viewer=useRef(),bgm=useRef(null);const [enter
     </div>
    </footer>
   </>}
-  {entered&&walk&&!art&&!list&&<Joystick onMove={(x,y)=>viewer.current?.stick(x,y)}/>}
-  {busy&&entered&&<div className="loading" role="status">다음 공간을 불러오고 있습니다<span className="spinner"/></div>}
+  {entered&&walk&&!art&&!list&&!menu&&!intro&&<Joystick onMove={(x,y)=>viewer.current?.stick(x,y)}/>}
+  <Dialog open={intro} onOpenChange={setIntro}><DialogContent className="intro-dialog" showCloseButton={false}>
+   <em>Respect differences</em>
+   <DialogTitle><span className="sr-only">전시 소개 </span>네오아이즈의<br/>2026년을 돌아보다</DialogTitle>
+   <DialogDescription>2026년의 주요 행사와 함께한 순간들을 소개하는 네오아이즈의 기록 공간입니다.<br/><br/>서로의 다름을 존중하며 함께 만든 뜻깊은 장면들을 만나보세요.</DialogDescription>
+   <button className="close-dialog" aria-label="닫기" onClick={()=>setIntro(false)}><X/></button>
+  </DialogContent></Dialog>
+  {busy&&entered&&<output className="loading">다음 공간을 불러오고 있습니다<span className="spinner"/></output>}
   {error&&<div className="error" role="alert">{error}<button onClick={()=>{setError('');if(!ready||!viewer.current){setRetry(r=>r+1)}else void viewer.current.move(station,{face:'keep',initial:true})}}>다시 시도</button><button aria-label="알림 닫기" onClick={()=>setError('')}><X size={16}/></button></div>}
   <ArtDialog art={art} slide={slide} onSlide={setSlide} onArt={openArt} onClose={()=>setArt(null)}/>
   <Dialog open={list} onOpenChange={setList}><DialogContent className="list-dialog" showCloseButton={false}><button className="close-dialog" aria-label="닫기" onClick={()=>setList(false)}><X/></button><DialogTitle>행사 목록</DialogTitle><DialogDescription>2026년 네오아이즈의 주요 행사들을 만나보세요.</DialogDescription><div className="art-grid">{artworks.map(a=><button key={a.id} onClick={()=>{setList(false);openArt(a,0)}}><img src={asset(a.image)} alt=""/>{a.title}<ArrowUpRight size={16}/></button>)}</div></DialogContent></Dialog>
